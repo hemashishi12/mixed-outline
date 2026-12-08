@@ -9,16 +9,19 @@ class Element {
   addClass(cls) { this.classes.add(cls); }
   empty() { this.children = []; }
   setText(text) { this.text = text; }
+  append(text) { this.children.push(text); }
   setAttribute() {}
   addEventListener() {}
   createDiv(options = '') { return this.createEl('div', typeof options === 'string' ? { cls: options } : options); }
   createEl(tag, options = {}) {
     const element = new Element(options.cls ?? '');
+    element.text = options.text;
     this.children.push(element);
     return element;
   }
   querySelector(selector) {
     for (const child of this.children) {
+      if (typeof child === 'string') continue;
       if (child.classes.has(selector.slice(1))) return child;
       const nested = child.querySelector(selector);
       if (nested) return nested;
@@ -77,6 +80,42 @@ async function setup(store = { data: { outlineMode: 'remember' } }) {
 
 const node = (view, title) => view.lastNodes.find(item => item.title === title);
 const folded = (view, title) => view.collapsed.has(node(view, title).id);
+
+test('numbered labels color the keyword by list depth and keep the rest of the text', async () => {
+  const f = await setup();
+  const { settings } = f.plugin;
+  settings.maxListKeywordLength = 3;
+  settings.listKeywordColors = ['#123456', '#234567', '#345678', '#456789', '#56789a', '#6789ab', '#789abc'];
+  f.setFile('A.md', [
+    '#### 标题', '1. **计划**：说明', '   1) 二级数字条目', '      1. 🧑‍💻𠮷e\u0301丁',
+    '         1. 第四级，说明', '            1. 第五级', '               1. 第六级',
+    '                  1. 第七级', '                     1. 第八级',
+    '2. Go now', '3. 《书名》', '4. 换行', '   续行',
+    '- 无序', '  1. 隐藏条目', '5. [x] 任务', '6.',
+  ].join('\n'));
+  await f.view.render();
+  await f.view.expandAll();
+
+  function coloredLabels(element) {
+    if (typeof element === 'string') return [];
+    if (element.classes.has('mixed-outline-text')) {
+      const keyword = element.querySelector('.mixed-outline-keyword');
+      return keyword ? [[keyword.text, keyword.style.color, element.children[1]]] : [];
+    }
+    return element.children.flatMap(coloredLabels);
+  }
+
+  assert.deepEqual(coloredLabels(f.view.contentEl), [
+    ['计划', '#123456', '：说明'], ['二级数', '#234567', '字条目'],
+    ['🧑‍💻𠮷e\u0301', '#345678', '丁'], ['第四级', '#456789', '，说明'], ['第五级', '#56789a', ''],
+    ['第六级', '#6789ab', ''], ['第七级', '#789abc', ''], ['第八级', '#789abc', ''],
+    ['Go', '#123456', ' now'], ['换行', '#123456', ''],
+  ]);
+
+  settings.highlightListKeywords = false;
+  await f.view.render();
+  assert.deepEqual(coloredLabels(f.view.contentEl), []);
+});
 
 test('manual folds and expansions survive file switches and plugin recreation', async () => {
   const f = await setup();

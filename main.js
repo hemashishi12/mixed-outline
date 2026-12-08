@@ -1,5 +1,6 @@
 const {
   ItemView,
+  MarkdownRenderChild,
   MarkdownView,
   Notice,
   Plugin,
@@ -9,13 +10,41 @@ const {
   editorInfoField,
   setIcon,
 } = require("obsidian");
-const { EditorView } = require("@codemirror/view");
+const { Decoration, EditorView, ViewPlugin } = require("@codemirror/view");
 
 const VIEW_TYPE_MIXED_OUTLINE = "mixed-outline-view";
+const MAX_LIST_KEYWORD_LENGTH = 500;
+const LIST_KEYWORD_PRESETS = [
+  {
+    id: "original",
+    name: "Original seven colors / 初版七色",
+    colors: ["#b84f34", "#237f70", "#805db2", "#276db2", "#9a640d", "#b34778", "#647323"],
+  },
+  {
+    id: "macaron",
+    name: "Cool Macaron / 冷调马卡龙",
+    colors: ["#9bc7ee", "#96d9ca", "#c2b3ef", "#8fcdd9", "#a9b8ec", "#a9d8b8", "#d0b8e4"],
+  },
+  {
+    id: "morandi",
+    name: "Cool Morandi / 冷调莫兰迪",
+    colors: ["#6f8ea8", "#648e82", "#9084a5", "#5d929f", "#737faa", "#829786", "#a088a1"],
+  },
+];
+const keywordSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
 
 const DEFAULT_SETTINGS = {
   showHeadings: true,
   showOrderedLists: true,
+  highlightListKeywords: true,
+  highlightListKeywordsInNote: false,
+  ignoreListKeywordFormattingSpaces: true,
+  maxListKeywordLength: 100,
+  listKeywordColors: LIST_KEYWORD_PRESETS[0].colors,
+  listKeywordPreset: "",
+  listKeywordCustomPresets: {},
   stripMarkdownFormatting: true,
   maxItemLength: 160,
   openOnStartup: false,
@@ -40,6 +69,9 @@ class MixedOutlinePlugin extends Plugin {
     this.readingRoot = null;
     this.readingDocument = null;
     this.readingHandler = null;
+    this.noteKeywordEditorExtensions = [];
+    this.readingKeywordCleanups = new Set();
+    this.readingKeywordSource = null;
 
     this.registerMarkdownPostProcessor((element, context) => {
       // Section boundaries belong to the document; list data-line offsets belong
@@ -48,7 +80,13 @@ class MixedOutlinePlugin extends Plugin {
         context, sourcePath: context.sourcePath,
         file: this.app.vault.getAbstractFileByPath?.(context.sourcePath),
       });
+      if (this.colorsKeywordsInNote()) this.colorReadingKeywords(element, context);
     });
+
+    if (this.colorsKeywordsInNote()) {
+      this.noteKeywordEditorExtensions.push(createNoteKeywordEditorExtension(this.settings));
+    }
+    this.registerEditorExtension(this.noteKeywordEditorExtensions);
 
     this.registerEditorExtension(EditorView.updateListener.of((update) => {
       if (!update.view.hasFocus ||
@@ -184,6 +222,7 @@ class MixedOutlinePlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       this.captureCurrentMarkdownFile();
       this.syncScrollListener();
+      if (this.colorsKeywordsInNote()) this.rerenderKeywordPreviews();
       if (this.settings.openOnStartup) {
         this.activateView(false);
       } else {
@@ -206,6 +245,7 @@ class MixedOutlinePlugin extends Plugin {
 
     this.detachScrollListener();
     this.detachReadingListener();
+    this.clearReadingKeywords();
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_MIXED_OUTLINE);
   }
 
@@ -213,6 +253,33 @@ class MixedOutlinePlugin extends Plugin {
     const data = await this.loadData() ?? {};
     const { foldStateByFile, outlineBehavior, autoSyncToCursor, autoSyncToScroll, ...settings } = data;
     this.settings = Object.assign({}, DEFAULT_SETTINGS, settings);
+    if (typeof settings.highlightListKeywords !== "boolean") {
+      this.settings.highlightListKeywords = DEFAULT_SETTINGS.highlightListKeywords;
+    }
+    if (typeof settings.highlightListKeywordsInNote !== "boolean") {
+      this.settings.highlightListKeywordsInNote = DEFAULT_SETTINGS.highlightListKeywordsInNote;
+    }
+    if (typeof settings.ignoreListKeywordFormattingSpaces !== "boolean") {
+      this.settings.ignoreListKeywordFormattingSpaces = DEFAULT_SETTINGS.ignoreListKeywordFormattingSpaces;
+    }
+    if (!isValidListKeywordLength(settings.maxListKeywordLength)) {
+      this.settings.maxListKeywordLength = DEFAULT_SETTINGS.maxListKeywordLength;
+    }
+    const savedColors = Array.isArray(settings.listKeywordColors) ? settings.listKeywordColors : [];
+    this.settings.listKeywordColors = DEFAULT_SETTINGS.listKeywordColors.map((fallback, index) => {
+      const color = savedColors[index];
+      return isListKeywordColor(color) ? color : fallback;
+    });
+    const customPresets = settings.listKeywordCustomPresets;
+    const customEntries = customPresets && typeof customPresets === "object" && !Array.isArray(customPresets)
+      ? Object.entries(customPresets) : [];
+    this.settings.listKeywordCustomPresets = Object.fromEntries(customEntries.filter(([name, colors]) =>
+      name.trim() && Array.isArray(colors) && colors.length === DEFAULT_SETTINGS.listKeywordColors.length &&
+      colors.every(isListKeywordColor)
+    ));
+    if (typeof settings.listKeywordPreset !== "string") {
+      this.settings.listKeywordPreset = DEFAULT_SETTINGS.listKeywordPreset;
+    }
     if (!["remember", "cursor", "scroll", "both"].includes(settings.outlineMode)) {
       // Preserve existing follow preferences; new installs start in remember mode.
       const hasLegacyMode = ["outlineBehavior", "autoSyncToCursor", "autoSyncToScroll"]
@@ -307,6 +374,68 @@ class MixedOutlinePlugin extends Plugin {
     this.syncScrollListener();
     this.scheduleCursorSync(this.getCurrentMarkdownView());
     await this.refreshViews();
+  }
+
+  colorsKeywordsInNote() {
+    return this.settings.highlightListKeywords && this.settings.highlightListKeywordsInNote;
+  }
+
+  async saveKeywordSettings() {
+    if (this.colorsKeywordsInNote() || this.noteKeywordEditorExtensions.length > 0) {
+      this.noteKeywordEditorExtensions.length = 0;
+      if (this.colorsKeywordsInNote()) {
+        this.noteKeywordEditorExtensions.push(createNoteKeywordEditorExtension(this.settings));
+      }
+      this.app.workspace.updateOptions();
+      this.clearReadingKeywords();
+      if (this.colorsKeywordsInNote()) this.rerenderKeywordPreviews();
+    }
+    await this.persistData();
+    await this.refreshViews();
+  }
+
+  rerenderKeywordPreviews() {
+    for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+      view.previewMode?.rerender(true);
+    }
+  }
+
+  clearReadingKeywords() {
+    for (const clear of this.readingKeywordCleanups) clear();
+    this.readingKeywordSource = null;
+  }
+
+  colorReadingKeywords(element, context) {
+    const items = element.querySelectorAll("ol > li[data-line]");
+    if (items.length === 0) return;
+    const info = context.getSectionInfo(element);
+    if (!info || typeof info.text !== "string") return;
+    if (this.readingKeywordSource?.text !== info.text) {
+      this.readingKeywordSource = { text: info.text, items: getNoteListItems(info.text, this.settings) };
+    }
+
+    const marks = [];
+    for (const item of items) {
+      const offset = item.getAttribute("data-line");
+      if (!/^\d+$/.test(offset ?? "")) continue;
+      const line = info.lineStart + Number(offset);
+      if (line > info.lineEnd) continue;
+      const entry = this.readingKeywordSource.items.get(line);
+      if (!entry) continue;
+      const keyword = getListKeyword(entry.title, this.settings);
+      if (keyword) marks.push(...markReadingKeyword(item, keyword, getListKeywordColor(entry, this.settings)));
+    }
+
+    if (marks.length > 0) {
+      const clear = () => {
+        for (const mark of marks) mark.replaceWith(...mark.childNodes);
+        this.readingKeywordCleanups.delete(clear);
+      };
+      const child = new MarkdownRenderChild(element);
+      child.register(clear);
+      this.readingKeywordCleanups.add(clear);
+      context.addChild(child);
+    }
   }
 
   async toggleAutoSyncToScroll() {
@@ -948,7 +1077,17 @@ class MixedOutlineView extends ItemView {
     markerEl.setText(getNodeMarker(node));
 
     const textEl = rowEl.createDiv("mixed-outline-text");
-    textEl.setText(node.title || "(empty)");
+    const settings = this.plugin.settings;
+    const keyword = node.ordered && settings.highlightListKeywords
+      ? getListKeyword(node.title, settings)
+      : "";
+    if (keyword) {
+      const keywordEl = textEl.createEl("span", { cls: "mixed-outline-keyword", text: keyword });
+      keywordEl.style.color = getListKeywordColor(node, settings);
+      textEl.append(node.title.slice(keyword.length));
+    } else {
+      textEl.setText(node.title || "(empty)");
+    }
 
     rowEl.addEventListener("click", () => {
       if (hasChildren && this.collapsed.has(node.id)) {
@@ -1062,81 +1201,242 @@ class MixedOutlineSettingTab extends PluginSettingTab {
   }
 
   display() {
-    const { containerEl } = this;
+    const { containerEl, plugin } = this;
+    const { settings } = plugin;
+    const label = (english, chinese) => `${english} / ${chinese}`;
     containerEl.empty();
 
-    new Setting(containerEl)
-      .setName("Show headings")
-      .setDesc("Include Markdown headings in the mixed outline.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.showHeadings).onChange(async (value) => {
-          this.plugin.settings.showHeadings = value;
-          await this.plugin.saveSettings();
-        })
-      );
+    const page = containerEl.createDiv("mixed-outline-settings");
+    const addGroup = (title) => {
+      const group = page.createEl("section", { cls: "mixed-outline-settings-group" });
+      group.createEl("h3", { cls: "mixed-outline-settings-group-title", text: title });
+      return group.createDiv("mixed-outline-settings-rows");
+    };
 
-    new Setting(containerEl)
-      .setName("Show ordered lists")
-      .setDesc("Include numbered list items such as 1. and 2.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.showOrderedLists).onChange(async (value) => {
-          this.plugin.settings.showOrderedLists = value;
-          await this.plugin.saveSettings();
-        })
-      );
+    const display = addGroup(label("Outline display", "大纲显示"));
+    new Setting(display)
+      .setName(label("Show headings", "显示标题"))
+      .addToggle(toggle => toggle.setValue(settings.showHeadings).onChange(async value => {
+        settings.showHeadings = value;
+        await plugin.saveSettings();
+      }));
 
-    new Setting(containerEl)
-      .setName("Strip Markdown formatting")
-      .setDesc("Display cleaner outline text by hiding common inline Markdown syntax.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.stripMarkdownFormatting)
-          .onChange(async (value) => {
-            this.plugin.settings.stripMarkdownFormatting = value;
-            await this.plugin.saveSettings();
-          })
-      );
+    new Setting(display)
+      .setName(label("Show numbered lists", "显示数字列表"))
+      .addToggle(toggle => toggle.setValue(settings.showOrderedLists).onChange(async value => {
+        settings.showOrderedLists = value;
+        await plugin.saveSettings();
+      }));
 
-    new Setting(containerEl)
-      .setName("Maximum item length")
-      .setDesc("Trim very long outline items.")
-      .addText((text) =>
+    new Setting(display)
+      .setName(label("Simplify Markdown formatting", "简化 Markdown 格式"))
+      .setDesc("Hide inline markers for bold, links, and similar formatting.\n在大纲条目中隐藏粗体、链接等行内标记。")
+      .addToggle(toggle => toggle.setValue(settings.stripMarkdownFormatting).onChange(async value => {
+        settings.stripMarkdownFormatting = value;
+        await plugin.saveKeywordSettings();
+      }));
+
+    new Setting(display)
+      .setName(label("Maximum item length", "最大条目长度"))
+      .setDesc("Trim outline labels to 20–500 characters.\n大纲条目的显示长度可设为 20–500 字。")
+      .addText(text => {
+        text.inputEl.inputMode = "numeric";
         text
-          .setPlaceholder("160")
-          .setValue(String(this.plugin.settings.maxItemLength))
-          .onChange(async (value) => {
+          .setPlaceholder(String(DEFAULT_SETTINGS.maxItemLength))
+          .setValue(String(settings.maxItemLength))
+          .onChange(async value => {
             const parsed = Number.parseInt(value, 10);
-            this.plugin.settings.maxItemLength = Number.isFinite(parsed)
+            settings.maxItemLength = Number.isFinite(parsed)
               ? Math.max(20, Math.min(parsed, 500))
               : DEFAULT_SETTINGS.maxItemLength;
-            await this.plugin.saveSettings();
-          })
-      );
+            await plugin.saveKeywordSettings();
+          });
+        text.inputEl.addEventListener("blur", () => text.setValue(String(settings.maxItemLength)));
+      });
 
-    new Setting(containerEl)
-      .setName("Open on startup")
-      .setDesc("Open the Mixed Outline view when Obsidian starts.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.openOnStartup).onChange(async (value) => {
-          this.plugin.settings.openOnStartup = value;
-          await this.plugin.saveSettings();
-        })
-      );
+    const behavior = addGroup(label("Startup and following", "启动与跟随"));
+    new Setting(behavior)
+      .setName(label("Open on startup", "启动时打开大纲"))
+      .addToggle(toggle => toggle.setValue(settings.openOnStartup).onChange(async value => {
+        settings.openOnStartup = value;
+        await plugin.saveSettings();
+      }));
 
-    new Setting(containerEl)
-      .setName("Outline mode / 大纲模式")
-      .setDesc("Remember manual folds, follow the cursor or clicked/selected text in Reading view, follow scrolling, or both. / 默认按文件记住手动折叠；跟随光标在阅读模式中跟随点击或选中文字，也可选择滚动跟随或两者。")
-      .addDropdown(dropdown => dropdown
-        .addOption("remember", "Remember manual folding per file / 按文件记住手动折叠")
-        .addOption("cursor", "Follow cursor / 跟随光标")
-        .addOption("scroll", "Follow scroll / 跟随滚动")
-        .addOption("both", "Follow cursor and scroll / 同时跟随光标与滚动")
-        .setValue(this.plugin.settings.outlineMode)
+    new Setting(behavior)
+      .setClass("mixed-outline-mode-setting")
+      .setName(label("Outline mode", "大纲模式"))
+      .setDesc("In Reading view, cursor following responds to clicks and text selections.\n阅读模式下，跟随光标会响应点击与文字选择。")
+      .addDropdown(dropdown => dropdown.addOptions({
+        remember: label("Remember manual folds", "按文件记住手动折叠"),
+        cursor: label("Follow cursor", "跟随光标"),
+        scroll: label("Follow scroll", "跟随滚动"),
+        both: label("Follow cursor and scroll", "同时跟随光标与滚动"),
+      })
+        .setValue(settings.outlineMode)
         .onChange(async value => {
-          this.plugin.settings.outlineMode = value;
-          await this.plugin.saveSettings();
-        })
+          settings.outlineMode = value;
+          await plugin.saveSettings();
+        }));
+
+    this.displayListKeywordSettings(addGroup(label("Numbered-list colors", "数字列表着色")), label);
+  }
+
+  displayListKeywordSettings(group, label) {
+    const { plugin } = this;
+    const { settings } = plugin;
+
+    new Setting(group)
+      .setName(label("Color list keywords", "启用关键词着色"))
+      .setDesc("Color the start of each numbered item, up to punctuation, whitespace, or the character limit.\n为侧栏中编号后的文字着色，遇到首个标点、空白或字数上限时停止。")
+      .addToggle(toggle => toggle.setValue(settings.highlightListKeywords).onChange(async value => {
+        settings.highlightListKeywords = value;
+        await plugin.saveKeywordSettings();
+      }));
+
+    const options = group.createEl("details", { cls: "mixed-outline-keyword-options" });
+    options.open = this.keywordOptions?.open ?? false;
+    this.keywordOptions = options;
+    options.createEl("summary", { text: label("Color options", "着色选项") });
+
+    new Setting(options)
+      .setName(label("Show keyword colors in notes", "正文显示关键词颜色"))
+      .setDesc("Use the sidebar colors in editing and Reading view.\n编辑和阅读模式中的正文使用侧栏颜色。")
+      .addToggle(toggle => toggle.setValue(settings.highlightListKeywordsInNote).onChange(async value => {
+        settings.highlightListKeywordsInNote = value;
+        await plugin.saveKeywordSettings();
+      }));
+
+    new Setting(options)
+      .setName(label("Ignore formatting spaces", "忽略中英和中数间的格式空格"))
+      .setDesc("Continue coloring across single spaces between Chinese and Latin letters or digits. Spaces do not count.\n汉字与英文字母或数字之间的单个空格延续着色，且不占字数。")
+      .addToggle(toggle => toggle.setValue(settings.ignoreListKeywordFormattingSpaces).onChange(async value => {
+        settings.ignoreListKeywordFormattingSpaces = value;
+        await plugin.saveKeywordSettings();
+      }));
+
+    new Setting(options)
+      .setName(label("Maximum colored characters", "最多着色字数"))
+      .setDesc(`Set a limit from 1 to ${MAX_LIST_KEYWORD_LENGTH} characters, including letters and digits.\n可设为 1–${MAX_LIST_KEYWORD_LENGTH} 字，字母和数字计入。`)
+      .addText(text => {
+        text.inputEl.type = "number";
+        text.inputEl.min = "1";
+        text.inputEl.max = String(MAX_LIST_KEYWORD_LENGTH);
+        text.setValue(String(settings.maxListKeywordLength));
+        text.onChange(async value => {
+          const length = Number(value);
+          if (!isValidListKeywordLength(length) || length === settings.maxListKeywordLength) return;
+          settings.maxListKeywordLength = length;
+          await plugin.saveKeywordSettings();
+        });
+        text.inputEl.addEventListener("blur", () => text.setValue(String(settings.maxListKeywordLength)));
+      });
+
+    this.displayListKeywordPalette(options, label);
+  }
+
+  displayListKeywordPalette(options, label) {
+    const { plugin } = this;
+    const { settings } = plugin;
+    const palette = options.createDiv("mixed-outline-palette");
+    const paletteHeader = palette.createDiv("mixed-outline-palette-header");
+    const paletteTitle = paletteHeader.createDiv();
+    paletteTitle.createEl("h4", { text: label("Colors by level", "各级列表颜色") });
+    paletteTitle.createDiv({ cls: "setting-item-description", text: "Levels 8 and deeper use the level 7 color.\n第 8 级及更深的列表沿用第 7 级颜色。" });
+    const controls = paletteHeader.createDiv("mixed-outline-palette-controls");
+    controls.createEl("label", { text: label("Preset", "配色预设"), attr: { for: "mixed-outline-preset-select" } });
+    const saveButton = controls.createEl("button", {
+      text: label("Save preset", "保存预设"),
+      attr: { type: "button", "aria-expanded": "false", "aria-controls": "mixed-outline-preset-form" },
+    });
+    const select = controls.createEl("select", { cls: "dropdown", attr: { id: "mixed-outline-preset-select" } });
+    const form = palette.createEl("form", { cls: "mixed-outline-preset-form", attr: { id: "mixed-outline-preset-form" } });
+    form.hidden = true;
+
+    const colors = palette.createDiv("mixed-outline-color-grid");
+    const pickers = [];
+    for (const [index, color] of settings.listKeywordColors.entries()) {
+      const level = index + 1;
+      const row = new Setting(colors)
+        .setName(`Level ${level}\n第 ${level} 级`)
+        .addColorPicker(picker => {
+          pickers.push(picker);
+          picker.setValue(color).onChange(async value => {
+            settings.listKeywordColors[index] = value;
+            settings.listKeywordPreset = "";
+            selectCurrentPalette();
+            await plugin.saveKeywordSettings();
+          });
+        });
+      row.controlEl.querySelector('input[type="color"]')?.setAttribute(
+        "aria-label", label(`Level ${level} color`, `第 ${level} 级颜色`)
       );
+    }
+
+    const palettes = [
+      ...LIST_KEYWORD_PRESETS,
+      ...Object.entries(settings.listKeywordCustomPresets).map(([name, colors]) => ({ id: `custom:${name}`, name, colors })),
+    ];
+    select.createEl("option", { text: label("Current colors", "当前配色"), attr: { value: "" } }).disabled = true;
+    const addOption = ({ id, name }) => select.createEl("option", { text: name, attr: { value: id } });
+    palettes.forEach(addOption);
+    const selectCurrentPalette = () => {
+      const paletteMatches = preset => preset.colors.every((color, index) =>
+        color.toLowerCase() === settings.listKeywordColors[index].toLowerCase()
+      );
+      const selected = palettes.find(preset => preset.id === settings.listKeywordPreset && paletteMatches(preset))
+        ?? palettes.find(paletteMatches);
+      select.value = selected?.id ?? "";
+    };
+    selectCurrentPalette();
+
+    select.addEventListener("change", async () => {
+      const preset = palettes.find(preset => preset.id === select.value);
+      if (!preset) return;
+      settings.listKeywordPreset = preset.id;
+      settings.listKeywordColors = [...preset.colors];
+      pickers.forEach((picker, index) => picker.setValue(preset.colors[index]));
+      await plugin.saveKeywordSettings();
+    });
+
+    form.createEl("label", { text: label("Preset name", "预设名称"), attr: { for: "mixed-outline-preset-name" } });
+    const fields = form.createDiv("mixed-outline-preset-fields");
+    const nameInput = fields.createEl("input", {
+      attr: { id: "mixed-outline-preset-name", type: "text", required: "" },
+    });
+    fields.createEl("button", { text: label("Save", "保存"), attr: { type: "submit" } });
+    const cancel = fields.createEl("button", { text: label("Cancel", "取消"), attr: { type: "button" } });
+    const error = form.createDiv({ cls: "setting-item-description", attr: { role: "alert" } });
+    const showForm = open => {
+      form.hidden = !open;
+      saveButton.setAttribute("aria-expanded", String(open));
+      error.textContent = "";
+      if (open) nameInput.focus();
+      else {
+        nameInput.value = "";
+        saveButton.focus();
+      }
+    };
+    saveButton.addEventListener("click", () => showForm(form.hidden));
+    cancel.addEventListener("click", () => showForm(false));
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const name = nameInput.value.trim();
+      if (!name || palettes.some(preset => preset.name.toLowerCase() === name.toLowerCase())) {
+        error.textContent = name
+          ? label("This preset name is already in use.", "此预设名称已使用。")
+          : label("Enter a preset name.", "请输入预设名称。");
+        nameInput.focus();
+        return;
+      }
+      const preset = { id: `custom:${name}`, name, colors: [...settings.listKeywordColors] };
+      settings.listKeywordCustomPresets = { ...settings.listKeywordCustomPresets, [name]: preset.colors };
+      settings.listKeywordPreset = preset.id;
+      palettes.push(preset);
+      addOption(preset);
+      select.value = preset.id;
+      showForm(false);
+      await plugin.persistData();
+    });
   }
 }
 
@@ -1336,6 +1636,8 @@ function parseMixedOutlineEntries(source, filePath, settings) {
       marker: listItem.marker,
       startNumber: listItem.startNumber,
       listLevel: listNesting + 1,
+      contentCh: listItem.contentCh,
+      rawText: listItem.rawText,
       listRunId,
       effectiveLevel: baseHeadingLevel + listNesting + 1,
       children: [],
@@ -1386,6 +1688,7 @@ function parseListItem(line, settings) {
     hidden,
     title: cleanDisplayText(rawText.replace(/^\[[ xX-]\](?:[ \t]+|$)/, ""), settings),
     ch: match[1].length,
+    contentCh: match[1].length + marker.length + (match[5]?.length ?? 0),
   };
 }
 
@@ -1426,20 +1729,190 @@ function addDisplayMarkers(entries) {
   return entries;
 }
 
+function isValidListKeywordLength(length) {
+  return Number.isInteger(length) && length >= 1 && length <= MAX_LIST_KEYWORD_LENGTH;
+}
+
+function isListKeywordColor(color) {
+  return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color);
+}
+
+function getListKeyword(title, settings) {
+  const maxLength = settings.maxListKeywordLength;
+  const segments = keywordSegmenter?.segment(title) ?? Array.from(title, segment => ({ segment }));
+  let end = 0;
+  let count = 0;
+  for (const { segment } of segments) {
+    if (count === maxLength) break;
+    if (/^[\s\p{P}]/u.test(segment)) {
+      if (segment !== " " || !settings.ignoreListKeywordFormattingSpaces || !isFormattingSpace(title, end)) break;
+    } else {
+      count += 1;
+    }
+    end += segment.length;
+  }
+  return title.slice(0, end);
+}
+
+function isFormattingSpace(text, index) {
+  const before = text.slice(0, index);
+  const after = text.slice(index + 1);
+  return (/\p{Script=Han}[\p{M}\uFE0F]*$/u.test(before) && /^[\p{Script=Latin}\p{Nd}]/u.test(after)) ||
+    (/[\p{Script=Latin}\p{Nd}][\p{M}]*$/u.test(before) && /^\p{Script=Han}/u.test(after));
+}
+
+function getListKeywordColor(entry, settings) {
+  const colors = settings.listKeywordColors;
+  return colors[Math.min(entry.listLevel, colors.length) - 1];
+}
+
+function getNoteListItems(source, settings) {
+  const noteSettings = { ...settings, showHeadings: false, showOrderedLists: true };
+  const entries = parseMixedOutlineEntries(source, "", noteSettings);
+  return new Map(entries.map(entry => [entry.line, entry]));
+}
+
+function createNoteKeywordEditorExtension(settings) {
+  return ViewPlugin.fromClass(class {
+    constructor(view) {
+      this.items = getNoteListItems(view.state.doc.toString(), settings);
+      this.decorations = this.decorate(view);
+    }
+
+    update(update) {
+      if (update.docChanged) this.items = getNoteListItems(update.state.doc.toString(), settings);
+      if (update.docChanged || update.viewportChanged) this.decorations = this.decorate(update.view);
+    }
+
+    decorate(view) {
+      const ranges = [];
+      for (const { from, to } of view.visibleRanges) {
+        const doc = view.state.doc;
+        const lastLine = doc.lineAt(to).number;
+        for (let number = doc.lineAt(from).number; number <= lastLine; number += 1) {
+          const entry = this.items.get(number - 1);
+          if (!entry) continue;
+          const keyword = getListKeyword(entry.title, settings);
+          if (!keyword) continue;
+
+          const start = doc.line(number).from + entry.contentCh;
+          const color = getListKeywordColor(entry, settings);
+          const mark = Decoration.mark({
+            class: "mixed-outline-note-keyword",
+            attributes: { style: `--mixed-outline-keyword-color: ${color};` },
+          });
+          for (const segment of findEditorKeywordRanges(entry, keyword)) {
+            const markFrom = Math.max(from, start + segment.from);
+            const markTo = Math.min(to, start + segment.to);
+            if (markFrom < markTo) ranges.push(mark.range(markFrom, markTo));
+          }
+        }
+      }
+      return Decoration.set(ranges, true);
+    }
+  }, { decorations: plugin => plugin.decorations });
+}
+
+function findEditorKeywordRanges(entry, keyword) {
+  const raw = entry.rawText;
+  if (raw.startsWith(keyword)) return [{ from: 0, to: keyword.length }];
+
+  // Search only the characters retained by the sidebar's Markdown cleanup, in source order.
+  const { text, positions } = cleanInlineMarkdown(raw, true);
+  const start = text.search(/\S/u);
+  if (start < 0 || !text.startsWith(keyword, start)) return [];
+  const ranges = [];
+  for (const from of positions.slice(start, start + keyword.length)) {
+    const previous = ranges[ranges.length - 1];
+    if (previous?.to === from) previous.to += 1;
+    else ranges.push({ from, to: from + 1 });
+  }
+  return ranges;
+}
+
+function markReadingKeyword(item, keyword, color) {
+  const document = item.ownerDocument;
+  const nodes = [];
+  const { SHOW_ELEMENT, SHOW_TEXT, FILTER_ACCEPT, FILTER_SKIP, FILTER_REJECT } = document.defaultView.NodeFilter;
+  const walker = document.createTreeWalker(item, SHOW_ELEMENT | SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === 3) return FILTER_ACCEPT;
+      if (node.matches("ol, ul, pre, svg, .collapse-indicator, .markdown-embed, .internal-embed, .mixed-outline-reading-keyword")) return FILTER_REJECT;
+      return FILTER_SKIP;
+    },
+  });
+  let match = "";
+  while (match.length < keyword.length && walker.nextNode()) {
+    const node = walker.currentNode;
+    const value = match ? node.data : node.data.trimStart();
+    if (!value) continue;
+    const length = Math.min(value.length, keyword.length - match.length);
+    const part = value.slice(0, length);
+    if (!keyword.startsWith(part, match.length)) return [];
+    match += part;
+    nodes.push({ node, start: node.length - value.length, length });
+  }
+  if (match !== keyword) return [];
+
+  return nodes.map(({ node, start, length }) => {
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, start + length);
+    const mark = document.createElement("span");
+    mark.className = "mixed-outline-reading-keyword";
+    mark.style.color = color;
+    range.surroundContents(mark);
+    return mark;
+  });
+}
+
+const INLINE_MARKDOWN = [
+  [/!\[([^\]]*)\]\([^)]+\)/gd, 1],
+  [/\[([^\]]+)\]\([^)]+\)/gd, 1],
+  [/\[\[([^\]|]+)\|([^\]]+)\]\]/gd, 2],
+  [/\[\[([^\]]+)\]\]/gd, 1],
+  [/`([^`]+)`/gd, 1],
+  [/(\*\*|__)(.*?)\1/gd, 2],
+  [/(\*|_)(.*?)\1/gd, 2],
+  [/~~(.*?)~~/gd, 1],
+  [/<[^>]+>/gd, 0],
+];
+
+function cleanInlineMarkdown(text, mapPositions = false) {
+  let positions = mapPositions ? Array.from({ length: text.length }, (_, index) => index) : null;
+  for (const [pattern, group] of INLINE_MARKDOWN) {
+    if (!mapPositions) {
+      text = text.replace(pattern, group ? `$${group}` : "");
+      continue;
+    }
+
+    let start = 0;
+    let clean = "";
+    const nextPositions = [];
+    for (const match of text.matchAll(pattern)) {
+      clean += text.slice(start, match.index) + (group ? match[group] : "");
+      for (let index = start; index < match.index; index += 1) nextPositions.push(positions[index]);
+      if (group) {
+        const [captureStart, captureEnd] = match.indices[group];
+        for (let index = captureStart; index < captureEnd; index += 1) nextPositions.push(positions[index]);
+      }
+      start = match.index + match[0].length;
+    }
+    if (start) {
+      clean += text.slice(start);
+      for (let index = start; index < text.length; index += 1) nextPositions.push(positions[index]);
+      text = clean;
+      positions = nextPositions;
+    }
+  }
+  return { text, positions };
+}
+
 function cleanDisplayText(text, settings) {
   let value = String(text ?? "").trim();
 
   if (settings.stripMarkdownFormatting) {
-    value = value
-      .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
-      .replace(/\[\[([^\]]+)\]\]/g, "$1")
-      .replace(/`([^`]+)`/g, "$1")
-      .replace(/(\*\*|__)(.*?)\1/g, "$2")
-      .replace(/(\*|_)(.*?)\1/g, "$2")
-      .replace(/~~(.*?)~~/g, "$1")
-      .replace(/<[^>]+>/g, "");
+    value = cleanInlineMarkdown(value).text;
   }
 
   const maxLength = Number.isFinite(settings.maxItemLength)
@@ -1660,6 +2133,8 @@ module.exports.__test = {
   MixedOutlineView,
   assignFoldKeys,
   buildMixedOutlineTree,
+  createNoteKeywordEditorExtension,
+  getListKeyword,
   parseMixedOutlineEntries,
   addDisplayMarkers,
   findNodePathForLine,
