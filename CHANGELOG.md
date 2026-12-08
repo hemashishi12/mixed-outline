@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0 — 2026-12-09
+
+- Color list keywords in the sidebar by nesting level. Choose from Original seven colors, Cool Macaron, and Cool Morandi, or save a custom palette with a color for each of the first seven levels.
+- Optionally match the sidebar colors in Live Preview, Source mode, and Reading view.
+- Set the maximum number of colored characters. The default is 100, and the optional formatting-space rule lets coloring continue across single Chinese–Latin or Chinese–digit spaces.
+- Group the settings into bilingual sections with collapsible color options. Upgrades keep existing settings, folds, colors, and presets.
+- Rewrite the English and Chinese quick-start guides and illustrate the combined outline with a synthetic sample note.
+
 ## 1.4.0 — 2026-10-25
 
 - Replace separate behavior/follow controls with one **Outline mode / 大纲模式** dropdown: **Remember manual folding per file / 按文件记住手动折叠** (default for new installations), **Follow cursor / 跟随光标**, **Follow scroll / 跟随滚动**, and **Follow cursor and scroll / 同时跟随光标与滚动**. Following never overwrites saved manual folds.
